@@ -47,10 +47,11 @@ class MemcacheStoreLayoutIO:
     return; lease lifetime is owned by the MemCache backend TTL.
     """
 
-    def __init__(self, backend, lease_ttl_ms: int = 600000, max_segments: int = 1024):
+    def __init__(self, backend, lease_ttl_ms: int = 600000, max_segments: int = 1024, *, optional_writes: bool = False):
         if lease_ttl_ms <= 0 or max_segments <= 0:
             raise ValueError("Positive lease duration and copy batch size are required")
         self.backend = backend
+        self.optional_writes = optional_writes
         self.lease_ttl_ms = lease_ttl_ms
         self.max_segments = max_segments
         # A batch can restore the same immutable object into several requests.
@@ -95,7 +96,7 @@ class MemcacheStoreLayoutIO:
     def batch_is_exist(self, keys: list[str]) -> list[int]:
         # Allocation alone is not a hit: only published objects are readable.
         values = self.backend.batch_is_readable(keys)
-        if len(values) != len(keys):
+        if values is None or len(values) != len(keys) or any(type(value) is not bool for value in values):
             raise RuntimeError("MemCache returned an incomplete readability response")
         return [int(value) for value in values]
 
@@ -165,9 +166,9 @@ class MemcacheStoreLayoutIO:
                 ):
                     raise RuntimeError("MemCache object size differs from the local StoreLayout")
                 gvas = [info.gva_list()[0] for info in infos]
-            if writing and len(gvas) == len(plans) and any(int(gva) == 0 for gva in gvas):
+            if writing and gvas is not None and len(gvas) == len(plans) and any(int(gva) == 0 for gva in gvas):
                 raise MemCacheAllocationError("MemCache could not allocate all requested objects")
-            if len(gvas) != len(plans) or any(not 0 < int(gva) < (1 << 64) - 1 for gva in gvas):
+            if gvas is None or len(gvas) != len(plans) or any(not 0 < int(gva) < (1 << 64) - 1 for gva in gvas):
                 raise RuntimeError("MemCache allocation/read lease failed")
             session.gvas = tuple(int(gva) for gva in gvas)
             session.completed = tuple(bytearray(len(plan.segments)) for plan in plans)
@@ -241,6 +242,11 @@ class MemcacheStoreLayoutIO:
                 np.fromiter((part.size for _, _, _, part in batch), dtype=np.int64, count=len(batch)),
             )
             if result != 0:
+                if self.optional_writes:
+                    # Leave these ranges incomplete. The step owner will abort
+                    # the affected sessions after all queued copies finish.
+                    logger.error("Shared pool layer save failed with code %s", result)
+                    return
                 raise RuntimeError(f"MemCache copy failed: result={result}")
             for session, i, j, _ in batch:
                 session.completed[i][j] = 1
@@ -280,7 +286,7 @@ class MemcacheStoreLayoutIO:
             keys = [plan.key for plan in session.plans]
             if session.writing and keys:
                 results = self.backend.batch_write_finish(keys, [0] * len(keys))
-                if len(results) != len(keys) or any(result != 0 for result in results):
+                if results is None or len(results) != len(keys) or any(result != 0 for result in results):
                     raise RuntimeError("MemCache publication failed")
         except Exception as error:
             try:

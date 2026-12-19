@@ -723,8 +723,8 @@ class TestMooncakeHybrid(unittest.TestCase):
             return [0] * len(keys)
 
         store.batch_put_start = start
-        with self.assertRaisesRegex(RuntimeError, "allocator disconnected"):
-            self.save_prefix(worker)
+        self.save_prefix(worker)
+        self.assertTrue(worker._save_disabled.is_set())
         for job in jobs:
             job.join(timeout=2)
             self.assertFalse(job.is_alive())

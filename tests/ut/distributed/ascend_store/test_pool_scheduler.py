@@ -2891,6 +2891,8 @@ class TestKVPoolSchedulerLayerwiseReachableLookup(unittest.TestCase):
             with self.subTest(statuses=statuses):
                 store.exists.return_value = statuses
                 self.assertEqual(scheduler._query_layerwise_block_hits([["block0"], ["block1"]]), expected)
+        store.exists.side_effect = RuntimeError("lookup unavailable")
+        self.assertEqual(scheduler._query_layerwise_block_hits([["block0"], ["block1"]]), [False, False])
         store.batch_is_readable.assert_not_called()
         store.batch_get_key_info.assert_not_called()
 
@@ -3523,12 +3525,14 @@ def test_review_layer_reuse_rechecks_evicted_early_prefix(contiguous_review_sche
     assert scheduler._get_layerwise_hit_tokens(request, 48, local_tokens) == 0
 
 
-def test_review_readability_count_mismatch_raises(contiguous_review_scheduler):
-    scheduler = contiguous_review_scheduler
-    scheduler.store_scheduler = SimpleNamespace(batch_is_readable=lambda keys: [True])
-
-    with pytest.raises(RuntimeError, match="invalid results"):
-        scheduler._query_layerwise_block_hits([["a"], ["b"], ["c"]])
+@pytest.mark.parametrize("bad_result", [[True], [True, 1, False], None, RuntimeError("lookup unavailable")])
+def test_unreliable_readability_is_a_miss_and_next_probe_can_hit(bad_result):
+    scheduler = LayerwiseKVPoolScheduler.__new__(LayerwiseKVPoolScheduler)
+    scheduler.store_scheduler = MagicMock()
+    scheduler.store_scheduler.batch_is_readable.side_effect = [bad_result, [True, True, True]]
+    keys = [["a", "b"], ["c"]]
+    assert scheduler._query_layerwise_block_hits(keys) == [False, False]
+    assert scheduler._query_layerwise_block_hits(keys) == [True, True]
 
 
 def _make_hybrid_lookup_scheduler(mode, family, lookahead):

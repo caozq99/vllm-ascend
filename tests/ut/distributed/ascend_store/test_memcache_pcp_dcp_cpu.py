@@ -88,6 +88,7 @@ def _load_production():
         {"get_group_layer_layouts", "get_group_layout"},
     )
     load("cache_config.py", {"get_sharded_mamba_group_ids", "infer_group_block_sizes"})
+    load("backend/base.py", {"query_block_hits"})
     load("backend/memcache_backend.py", {"make_full_key"})
     tree = ast.parse((_STORE / "backend/memcache_backend.py").read_text(encoding="utf-8"))
     constants: list[ast.stmt] = [
@@ -378,6 +379,7 @@ class TestMemcachePCPDCP(unittest.TestCase):
 
     def test_masks_fail_before_invalid_state_can_be_transferred(self):
         worker = SimpleNamespace(
+            layerwise_offload=True,
             block_key_hybrid=False,
             cache_coordinator=object(),
             cache_transfer_granularity=12288,
@@ -393,6 +395,9 @@ class TestMemcachePCPDCP(unittest.TestCase):
             self.production["_compute_reachable_store_masks"](worker, request)
         with self.assertRaisesRegex(RuntimeError, "load mask.*request.*12288"):
             self.production["_compute_reachable_load_masks"](worker, request, 12288)
+        worker.layerwise_offload = False
+        self.assertIsNone(self.production["_compute_reachable_store_masks"](worker, request))
+        self.assertFalse(request.can_save)
 
     def test_pcp_only_attention_replicas_still_share_objects(self):
         builder = self.bind(dcp=1)

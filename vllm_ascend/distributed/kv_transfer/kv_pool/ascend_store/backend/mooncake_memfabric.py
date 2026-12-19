@@ -88,7 +88,8 @@ class MooncakeMemFabricBackend(MooncakeBackend):
             return []
         store = self.store
         if store is None:
-            raise RuntimeError("Open the Mooncake Store before submitting a transfer")
+            logger.error("MemFabric Store is closed, skipping %s for %d keys", "PUT" if put else "GET", len(keys))
+            return [-1] * len(keys)
         try:
             if put:
                 raw = store.batch_put_from_multi_buffers(keys, addrs, sizes, self._build_replicate_config())
@@ -107,7 +108,7 @@ class MooncakeMemFabricBackend(MooncakeBackend):
     def put(self, keys, addrs, sizes, session_ids=None, *, memory_location: MemoryLocation | None = None) -> list[bool]:
         # session_ids (per-key session affinity) is a MemCache-only placement hint.
         values = self._transfer(keys, addrs, sizes, put=True)
-        return [True] * len(values)
+        return [value == 0 for value in values]
 
     def get(self, keys, addrs, sizes, *, memory_location: MemoryLocation | None = None) -> list[int]:
         values = self._transfer(keys, addrs, sizes, put=False)

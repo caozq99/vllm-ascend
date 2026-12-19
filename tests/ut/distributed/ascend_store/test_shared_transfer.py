@@ -180,6 +180,7 @@ def transfer(
     prefetch=False,
     parallel_lookup=False,
     store_tp=4,
+    connector="LayerwisePoolConnector",
 ):
     layout, caches = attention(tp, rank, source=source, chunk=4)
     spec = next(iter(layout.specs.values()))
@@ -194,7 +195,7 @@ def transfer(
             model_config=SimpleNamespace(enforce_eager=enforce_eager),
             speculative_config=SimpleNamespace(method="mtp", draft_model_config=None) if mtp else None,
             kv_transfer_config=SimpleNamespace(
-                kv_connector="LayerwisePoolConnector",
+                kv_connector=connector,
                 kv_role=kv_role,
                 kv_connector_extra_config={
                     "store_tp_size": store_tp,
@@ -947,6 +948,33 @@ def test_warm_write_skips_address_planning_for_readable_chunks(monkeypatch, conc
     assert backend.readable == existing | expected
     writer.close()
     assert not backend.leases
+
+
+@pytest.mark.parametrize("failure", ["allocation", "bulk_copy", "layer_copy", "publication"])
+def test_optional_shared_save_releases_pin_without_publishing(monkeypatch, failure):
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(Event=MagicMock), raising=False)
+    backend = MemoryBackend()
+    layerwise = failure == "layer_copy"
+    writer, caches = transfer(backend, 2, 0, layerwise, True, connector="AscendStoreConnector")
+    if failure == "allocation":
+        backend.batch_alloc = MagicMock(side_effect=RuntimeError("allocation failed"))
+    elif failure == "publication":
+        backend.batch_write_finish = MagicMock(return_value=None)
+    else:
+        backend.fail_copy = True
+    request = saved_request()
+    request.event_id = 17
+    try:
+        writer.prepare_step(step(request))
+        if layerwise:
+            for owner in caches:
+                writer.save_layer(owner)
+        writer.finish_step()
+        assert writer.completed_events == {17: 1}
+        assert not writer.saves and not writer.io._references
+        assert not backend.readable
+    finally:
+        writer.close()
 
 
 def test_layerwise_missing_owner_cannot_publish(monkeypatch):

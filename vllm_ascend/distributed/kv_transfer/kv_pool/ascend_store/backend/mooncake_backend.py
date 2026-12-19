@@ -695,13 +695,20 @@ class MooncakeBackend(Backend):
                 return self.store.batch_is_exist(keys, self._prefetch_conf.options)
             return self.store.batch_is_exist(keys)
 
-    def remove_all(self) -> None:
+    def remove_all(self) -> bool:
         """Delete every object on the Mooncake master. The client stays open."""
         if not self._store_initialized or self.store is None:
-            return
-        removed_count = self.store.remove_all(force=True)
+            logger.error("Cannot reset an uninitialized Mooncake store")
+            return False
+        try:
+            removed_count = self.store.remove_all(force=True)
+        except RuntimeError:
+            logger.exception("Mooncake remove_all failed")
+            return False
         if removed_count < 0:
-            raise RuntimeError(f"Mooncake remove_all failed with code {removed_count}")
+            logger.error("Mooncake remove_all failed with code %s", removed_count)
+            return False
+        return True
 
     def batch_is_readable(self, keys: list[str]) -> list[bool]:
         """Map committed Mooncake objects to the common readability contract."""
@@ -733,11 +740,10 @@ class MooncakeBackend(Backend):
 
     def _call_layerwise_batch(self, operation: str, keys: list[str], *args: object) -> list[int]:
         self.ensure_initialized()
-        if self.store is None:
-            raise RuntimeError(f"Mooncake store is unavailable for {operation}")
         method = getattr(self.store, operation, None)
         if not callable(method):
-            raise RuntimeError(f"Mooncake client does not support {operation}")
+            logger.error("Mooncake %s unavailable, skipping %d keys", operation, len(keys))
+            return [-1] * len(keys)
         return require_aligned_batch_results(operation, keys, method(*args))
 
     def batch_put_start(self, keys: list[str], sizes: list[int]) -> list[int]:
@@ -792,11 +798,10 @@ class MooncakeBackend(Backend):
 
     def batch_get_end(self, keys: list[str]) -> int:
         self.ensure_initialized()
-        if self.store is None:
-            raise RuntimeError("Mooncake store is unavailable for batch_get_session_end")
         method = getattr(self.store, "batch_get_session_end", None)
         if not callable(method):
-            raise RuntimeError("Mooncake client does not support batch_get_session_end")
+            logger.error("Mooncake batch_get_session_end unavailable for %d keys", len(keys))
+            return -1
         return int(method(keys))
 
     def put(

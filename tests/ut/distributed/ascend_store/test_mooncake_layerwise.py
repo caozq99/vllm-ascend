@@ -248,6 +248,7 @@ class TestMooncakeWorkerSessionPreparation(unittest.TestCase):
         worker.m_store.batch_get_end.return_value = 0
 
         self.assertEqual(worker._start_layerwise_put_keys(keys, 60), [0, -1])
+        self.assertEqual(worker._start_layerwise_put_keys(keys, 0), [-1, -1])
         self.assertEqual(worker._start_layerwise_get_keys(keys), [0, 0])
         worker._end_layerwise_load_keys(keys + ["k0"])
         self.assertEqual(worker._start_layerwise_put_keys([], 60), [])

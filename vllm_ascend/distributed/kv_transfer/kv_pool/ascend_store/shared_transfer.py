@@ -330,7 +330,14 @@ class SharedPoolTransfer:
         self.worker = worker
         extra = worker.vllm_config.kv_transfer_config.kv_connector_extra_config
         self.layerwise = shared_pool_uses_layerwise(worker.vllm_config)
-        self.io = MemcacheStoreLayoutIO(worker.m_store, int(extra.get("store_lease_ttl_ms", 600000)))
+        # Pool PD uses the same IO for mandatory handoff objects. Only the
+        # standalone cache can discard a write and compute a future miss.
+        self.io = MemcacheStoreLayoutIO(
+            worker.m_store,
+            int(extra.get("store_lease_ttl_ms", 600000)),
+            optional_writes=getattr(worker.vllm_config.kv_transfer_config, "kv_connector", None)
+            == "AscendStoreConnector",
+        )
         self._coalesce_prefix_reads = (
             extra.get("coalesce_prefix_reads", False)
             and self.layerwise
@@ -650,24 +657,28 @@ class SharedPoolTransfer:
         try:
             for request in metadata.requests:
                 if request.can_save and self.worker.can_put:
-                    plans = self._write_plans(request, seen)
-                    if request.published_prompt_end and not plans:
-                        if request.event_id is not None:
-                            self.completed_events[request.event_id] = 1
-                        continue
-                    # Recheck the remaining keys immediately before allocation.
+                    plans = ()
                     try:
+                        plans = self._write_plans(request, seen)
+                        if request.published_prompt_end and not plans:
+                            if request.event_id is not None:
+                                self.completed_events[request.event_id] = 1
+                            continue
+                        # Recheck the remaining keys immediately before allocation.
                         session = self.io.begin(plans, writing=True)
-                    except MemCacheAllocationError:
-                        if not skip_unallocated:
+                    except RuntimeError as error:
+                        if not self.io.optional_writes and not (
+                            skip_unallocated and isinstance(error, MemCacheAllocationError)
+                        ):
                             raise
                         # No DMA was submitted. Release the scheduler's save
                         # pin and let a sibling retry the same immutable key.
                         # PD checks all full objects again at final handoff.
-                        seen.difference_update(plan.key for plan in plans)
+                        if skip_unallocated:
+                            seen.difference_update(plan.key for plan in plans)
                         if request.event_id is not None:
                             self.completed_events[request.event_id] = 1
-                        logger.warning("Pool PD skipped an unallocated prefix save req=%s", request.req_id)
+                        logger.error("Skipping shared pool save for request %s, error=%s", request.req_id, error)
                         continue
                     self.saves.append((request, session))
         except Exception:
@@ -897,12 +908,21 @@ class SharedPoolTransfer:
                 event.record()
                 event.synchronize()
             for request, session in self.saves:
-                if not self.layerwise:
-                    self.io.copy(session)
-                self.io.finish(session)
+                try:
+                    if not self.layerwise:
+                        self.io.copy(session)
+                    self.io.finish(session)
+                except RuntimeError:
+                    if not self.io.optional_writes:
+                        raise
+                    # The layer queue has drained and bulk copies are synchronous.
+                    # The event releases the source pin, it does not publish KV.
+                    logger.exception("Shared pool save failed for request %s", request.req_id)
+                    self.io.abort(session)
+                else:
+                    logger.info("Ascend shared PUT req=%s objects=%d", request.req_id, len(session.plans))
                 if request.event_id is not None:
                     self.completed_events[request.event_id] = 1
-                logger.info("Ascend shared PUT req=%s objects=%d", request.req_id, len(session.plans))
         finally:
             self._abort_all()
 

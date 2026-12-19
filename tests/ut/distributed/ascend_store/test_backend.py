@@ -1181,21 +1181,21 @@ class TestMooncakeBackendMethods(unittest.TestCase):
             with self.subTest(removed_count=removed_count):
                 b.store.remove_all.reset_mock()
                 b.store.remove_all.return_value = removed_count
-                b.remove_all()
+                self.assertTrue(b.remove_all())
                 b.store.remove_all.assert_called_once_with(force=True)
 
     def test_remove_all_reports_backend_failure(self):
         b = self._make_backend()
-        b.store.remove_all.return_value = -1
-
-        with self.assertRaisesRegex(RuntimeError, "Mooncake remove_all failed with code -1"):
-            b.remove_all()
+        b.store.remove_all.side_effect = [-1, RuntimeError("reset unavailable")]
+        with self.assertLogs("vllm", level="ERROR"):
+            self.assertFalse(b.remove_all())
+            self.assertFalse(b.remove_all())
 
     def test_remove_all_skips_uninitialized_store(self):
         b = self._make_backend()
         b.store = None
         b._store_initialized = False
-        b.remove_all()
+        self.assertFalse(b.remove_all())
 
     def test_batch_is_readable_uses_committed_object_state(self):
         b = self._make_backend()
@@ -1281,6 +1281,15 @@ class TestMooncakeBackendMethods(unittest.TestCase):
         b.store.batch_get_session_start.return_value = []
         with self.assertRaisesRegex(RuntimeError, "returned 0 results for 1 keys"):
             b.batch_get_start(["k"])
+
+    def test_unavailable_runtime_session_api_fails_each_key(self):
+        b = self._make_backend()
+        for store in (None, object()):
+            with self.subTest(store=store):
+                b.store = store
+                self.assertEqual(b.batch_get_start(["a", "b"]), [-1, -1])
+                self.assertEqual(b.batch_commit(["a", "b"]), [-1, -1])
+                self.assertEqual(b.batch_get_end(["a", "b"]), -1)
 
     def test_register_buffer_with_store_independent_te(self):
         b = self._make_backend()

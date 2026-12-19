@@ -7,6 +7,7 @@ from typing import Any
 
 import torch
 from vllm.config import ParallelConfig
+from vllm.logger import logger
 from vllm.platforms import current_platform
 from vllm.platforms.interface import set_assigned_physical_gpu_ids
 
@@ -49,9 +50,18 @@ def query_block_hits(backend: Backend, keys_by_block: list[list[str]], max_trans
     readable: list[bool] = []
     for start in range(0, len(all_keys), batch_size):
         batch = all_keys[start : start + batch_size]
-        batch_readable = backend.batch_is_readable(batch)
-        if len(batch_readable) != len(batch) or any(type(state) is not bool for state in batch_readable):
-            raise RuntimeError("Layerwise readability probe returned invalid results")
+        try:
+            batch_readable = backend.batch_is_readable(batch)
+        except RuntimeError:
+            logger.exception("KV pool readability probe failed for %d keys, treating the lookup as a miss", len(batch))
+            return [False] * len(keys_by_block)
+        if (
+            not isinstance(batch_readable, (list, tuple))
+            or len(batch_readable) != len(batch)
+            or any(type(state) is not bool for state in batch_readable)
+        ):
+            logger.error("Invalid KV pool readability response for %d keys, treating the lookup as a miss", len(batch))
+            return [False] * len(keys_by_block)
         readable.extend(batch_readable)
 
     block_hits = []

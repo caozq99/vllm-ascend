@@ -335,7 +335,7 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
                 view.save_end_token = end * block_size
                 view.transfer.save_key_block_offset = start
                 view.transfer.save_block_keys = [None] * max(0, end - start)
-                if not request.can_save or not worker._is_layerwise_save_owner(group):
+                if not request.can_save or worker._save_disabled.is_set() or not worker._is_layerwise_save_owner(group):
                     continue
                 # The store mask selects logical blocks that may still map to null blocks.
                 key_indices = [
@@ -374,6 +374,15 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
                 if new:
                     try:
                         codes = worker._start_layerwise_put_keys(new, sum(worker.group_block_len[group]))
+                    except RuntimeError:
+                        # Stop opening PUTs, but finish preparing all required GETs.
+                        # The sender revokes prior groups when their tasks drain.
+                        logger.exception(
+                            "Layerwise PUT session failed for group %d, disabling saves for this step", group
+                        )
+                        worker._save_disabled.set()
+                        worker._queue_layerwise_revoke_keys(new)
+                        continue
                     except Exception:
                         worker._queue_layerwise_revoke_keys(new)
                         raise

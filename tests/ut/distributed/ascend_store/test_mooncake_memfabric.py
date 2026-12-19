@@ -65,6 +65,11 @@ def test_direct_transfer_and_release(sdk, monkeypatch):
     backend.close()
     assert sdk.unregister_buffer.call_args_list == [call(region.address) for region in reversed(regions)]
     sdk.close.assert_called_once()
+    sdk.reset_mock()
+    assert backend.put(keys, addresses, sizes) == [False, False]
+    assert backend.get(keys, addresses, sizes) == [-1, -1]
+    sdk.batch_put_from_multi_buffers.assert_not_called()
+    sdk.batch_get_into_multi_buffers.assert_not_called()
 
 
 def test_rejects_device_only_layout_before_registration(sdk):

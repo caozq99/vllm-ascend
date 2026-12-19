@@ -623,6 +623,11 @@ class KVCacheStoreLayerSendingThread(KVCacheStoreLayerSendingThreadBase):
         assert self._active_put_keys is not None
         active_indices = [index for index, key in enumerate(req_meta.keys) if key in self._active_put_keys]
         active_keys = [req_meta.keys[index] for index in active_indices]
+        if active_keys and self.save_disabled.is_set():
+            # A failed prefix read invalidates the suffix computed from it.
+            self._revoke_range_keys(active_keys)
+            self._active_put_keys.difference_update(active_keys)
+            active_keys = []
         if active_keys:
             self.sync_save_events[layer_id].synchronize()
             active_buffers = [req_meta.all_buffers[index] for index in active_indices]
@@ -631,11 +636,15 @@ class KVCacheStoreLayerSendingThread(KVCacheStoreLayerSendingThreadBase):
             buffers, sizes, offsets = self._normalize_transfer_ranges(
                 active_keys, active_buffers, active_sizes, active_offsets
             )
-            results = require_aligned_batch_results(
-                "batch_copy_put",
-                active_keys,
-                self.m_store.batch_copy_put(active_keys, buffers, sizes, offsets),
-            )
+            try:
+                results = require_aligned_batch_results(
+                    "batch_copy_put",
+                    active_keys,
+                    self.m_store.batch_copy_put(active_keys, buffers, sizes, offsets),
+                )
+            except RuntimeError:
+                logger.exception("Layerwise PUT failed at layer %d for %d keys", layer_id, len(active_keys))
+                results = [-1] * len(active_keys)
             _emit_range_debug_event("save", layer_id, active_sizes, active_offsets, results)
             failed_keys = [key for key, result in zip(active_keys, results, strict=True) if result < 0]
             if failed_keys:
@@ -653,6 +662,9 @@ class KVCacheStoreLayerSendingThread(KVCacheStoreLayerSendingThreadBase):
                     "batch_commit", active_keys, self.m_store.batch_commit(active_keys)
                 )
                 _emit_commit_debug_event(layer_id, len(active_keys), commit_results)
+            except RuntimeError:
+                logger.exception("Layerwise commit failed at layer %d for %d keys", layer_id, len(active_keys))
+                commit_results = [-1] * len(active_keys)
             except Exception:
                 self._revoke_range_keys(active_keys)
                 raise
@@ -806,7 +818,11 @@ class KVCacheStoreLayerSendingThread(KVCacheStoreLayerSendingThreadBase):
                 # remotely. Never compensate it with WRITE_FAIL (key removal).
                 for task in transfer_tasks:
                     task.write_finish_keys.clear()
-                finish_results = self.m_store.batch_write_finish(finish_keys, [0] * len(finish_keys))
+                try:
+                    finish_results = self.m_store.batch_write_finish(finish_keys, [0] * len(finish_keys))
+                except RuntimeError:
+                    logger.exception("MemCache publication failed for %d keys", len(finish_keys))
+                    return False
                 if (
                     finish_results is None
                     or len(finish_results) != len(finish_keys)
@@ -933,14 +949,19 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
             # Session cleanup on the worker thread must wait for an
             # in-flight range read. Recheck abort under the same lock so
             # a queued batch cannot start after cleanup closed the session.
-            with self._load_session_lock:
-                if self._load_abort_event.is_set():
-                    return
-                batch_results = self.m_store.batch_copy_get(active_keys, buffers, sizes, offsets)
-            results = require_aligned_batch_results("batch_copy_get", active_keys, batch_results)
+            try:
+                with self._load_session_lock:
+                    if self._load_abort_event.is_set():
+                        return
+                    batch_results = self.m_store.batch_copy_get(active_keys, buffers, sizes, offsets)
+                results = require_aligned_batch_results("batch_copy_get", active_keys, batch_results)
+            except RuntimeError:
+                logger.exception("Layerwise GET failed at layer %d for %d keys", layer_id, len(active_keys))
+                results = [-1] * len(active_keys)
             _emit_range_debug_event("load", layer_id, active_sizes, active_offsets, results)
             failed_indices = [index for index, result in zip(active_indices, results, strict=True) if result < 0]
             if failed_indices:
+                self.save_disabled.set()
                 self._mark_invalid_range_indices(req_meta, failed_indices)
                 self._active_load_indices.difference_update(failed_indices)
 

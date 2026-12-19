@@ -1092,17 +1092,18 @@ class BaseKVPoolWorker(ABC):
         if ensure_initialized is not None:
             ensure_initialized()
 
-    def reset_store(self) -> None:
+    def reset_store(self) -> bool:
         """Drain queued puts, then wipe the backend.
 
         Join first so a put already on the send thread cannot land after
         ``remove_all`` and repopulate the pool with the previous weights.
         """
         if self.shared_pool is not None:
-            raise RuntimeError("Shared pool reset requires a new cache_prefix; global deletion is not allowed")
+            logger.error("Shared pool reset requires a new cache_prefix, skipping global deletion")
+            return False
         if self.kv_send_thread is not None:
             self.kv_send_thread.request_queue.join()
-        self.m_store.remove_all()
+        return self.m_store.remove_all() is not False
 
     def lookup(
         self,
@@ -1439,9 +1440,9 @@ class BaseKVPoolWorker(ABC):
         :param tokens: the input tokens, with shape [seq_len]
         :return: Recoverable prefix length and per-group tail-key boundaries.
         """
-        if self.shared_pool is not None:
-            return StoreLookupResult(self.shared_pool.lookup(token_len, block_hashes, draft_suffixes or ()))
         try:
+            if self.shared_pool is not None:
+                return StoreLookupResult(self.shared_pool.lookup(token_len, block_hashes, draft_suffixes or ()))
             hits: list[list[int]] = []
             max_hit_position = self.max_model_len
             kv_cache_group_ids = kv_cache_group_ids or [0]
@@ -1806,47 +1807,32 @@ class KVPoolWorker(BaseKVPoolWorker):
             )
             load_get_start = time.perf_counter()
             self._wait_for_block_zeroing_before_get()
-            ret = self.m_store.get(key_list_c, addr_list_c, size_list_c)
+            try:
+                ret = self.m_store.get(key_list_c, addr_list_c, size_list_c)
+            except RuntimeError:
+                logger.exception("KV pool GET failed for request %s", request.req_id)
+                self._record_failed_request(request)
+                continue
             self._record_kv_connector_operation(
                 "load_get",
                 time.perf_counter() - load_get_start,
                 len(key_list_c),
             )
-            if (self.backend_name == "memcache" or self.enable_partial_hash_hits) and (
-                ret is None or len(ret) != len(key_list_c) or any(r != 0 for r in ret)
-            ):
+            if ret is None or len(ret) != len(key_list_c):
+                logger.error("Incomplete KV pool GET response for request %s", request.req_id)
                 self._record_failed_request(request)
                 continue
-            if ret is not None and any(r != 0 for r in ret):
-                missing_block_ids = record_failed_blocks(
-                    block_id_list_c,
-                    ret,
-                )
-                if len(request.block_ids_by_group) == 1:
-                    self._record_invalid_blocks_ids(missing_block_ids)
-                elif missing_block_ids:
-                    logger.error(
-                        "KV load failed for hybrid request %s. "
-                        "Skip invalid-block fallback to avoid scheduler crash. "
-                        "failed_blocks=%s",
-                        request.req_id,
-                        missing_block_ids,
-                    )
-            elif ret is None:
-                missing_block_ids = record_failed_blocks(
-                    block_id_list_c,
-                    [1] * len(block_id_list_c),
-                )
-                if len(request.block_ids_by_group) == 1:
-                    self._record_invalid_blocks_ids(missing_block_ids)
-                elif missing_block_ids:
-                    logger.error(
-                        "KV load failed for hybrid request %s. "
-                        "Skip invalid-block fallback to avoid scheduler crash. "
-                        "failed_blocks=%s",
-                        request.req_id,
-                        missing_block_ids,
-                    )
+            if any(r != 0 for r in ret):
+                logger.error("KV pool GET failed for request %s", request.req_id)
+                if (
+                    self.backend_name == "memcache"
+                    or self.enable_partial_hash_hits
+                    or len(request.block_ids_by_group) > 1
+                ):
+                    self._record_failed_request(request)
+                    continue
+                request.can_save = False
+                self._record_invalid_blocks_ids(record_failed_blocks(block_id_list_c, ret))
             logger.debug(
                 "KV pool worker backend get returned request=%s token_len=%d groups=%s keys=%d",
                 request.req_id,
@@ -2016,22 +2002,23 @@ class KVPoolWorker(BaseKVPoolWorker):
         )
         load_get_start = time.perf_counter()
         self._wait_for_block_zeroing_before_get()
-        ret = self.m_store.get(keys_c, addrs_c, sizes_c)
+        try:
+            ret = self.m_store.get(keys_c, addrs_c, sizes_c)
+        except RuntimeError:
+            logger.exception("KV pool TP-mismatch GET failed for %d keys", len(keys_c))
+            return False
         self._record_kv_connector_operation(
             "load_get",
             time.perf_counter() - load_get_start,
             len(keys_c),
         )
-        if self.backend_name == "memcache" and (ret is None or len(ret) != len(keys_c) or any(r != 0 for r in ret)):
+        if ret is None or len(ret) != len(keys_c):
+            logger.error("Incomplete KV pool TP-mismatch GET response for %d keys", len(keys_c))
             return False
-        if ret is not None and any(r != 0 for r in ret):
-            missing_block_ids = record_failed_blocks(block_ids_c, ret)
-            with self._invalid_block_ids_lock:
-                self._invalid_block_ids.update(missing_block_ids)
-        elif ret is None:
-            missing_block_ids = record_failed_blocks(block_ids_c, [1] * len(block_ids_c))
-            with self._invalid_block_ids_lock:
-                self._invalid_block_ids.update(missing_block_ids)
+        if any(r != 0 for r in ret):
+            if self.backend_name == "memcache":
+                return False
+            self._record_invalid_blocks_ids(record_failed_blocks(block_ids_c, ret))
         logger.debug(
             "KV pool worker tp_mismatch get returned keys=%d",
             len(keys_c),

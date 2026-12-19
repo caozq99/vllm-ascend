@@ -519,11 +519,11 @@ class TestGVALayerTransferFailures(unittest.TestCase):
 
     def test_gva_save_failure_policy(self):
         for strict in (False, True):
-            for copy_result, finish_result in ((-1, 0), (0, 1)):
+            for copy_result, finish_result in ((-1, [0]), (0, [1]), (0, RuntimeError("publication failed"))):
                 with self.subTest(strict=strict, copy_result=copy_result, finish_result=finish_result):
                     thread, store, save_finished, task = self._make_sending_thread(strict)
                     store.store.batch_copy.return_value = copy_result
-                    store.batch_write_finish.return_value = [finish_result]
+                    store.batch_write_finish.side_effect = [finish_result]
 
                     thread._handle_request([task])
                     self.assertEqual(thread._invalid_block_ids, {7} if strict else set())
@@ -545,6 +545,32 @@ class TestGVALayerTransferFailures(unittest.TestCase):
                         self.assertFalse(thread.write_results)
                         self.assertFalse(task.write_finish_keys)
                         self.assertTrue(save_finished.is_set())
+
+    def test_optional_range_save_revokes_failed_keys(self):
+        for failure in ("load", "copy", "commit"):
+            with self.subTest(failure=failure):
+                thread, store, _, _ = self._make_sending_thread(raise_on_transfer_failure=False)
+                meta = LayerRangeReqMeta(
+                    req_ids=["r1"],
+                    layer_id=0,
+                    block_ids=[7],
+                    keys=["k0"],
+                    all_buffers=[[100]],
+                    all_sizes=[[16]],
+                    all_offsets=[[0]],
+                )
+                store.batch_revoke.return_value = [0]
+                store.batch_copy_put.return_value = [16]
+                if failure == "load":
+                    thread.save_disabled.set()
+                elif failure == "copy":
+                    store.batch_copy_put.side_effect = RuntimeError("copy failed")
+                else:
+                    store.batch_commit.side_effect = RuntimeError("commit failed")
+                thread._handle_range_request(meta)
+                store.batch_revoke.assert_called_once_with(["k0"])
+                self.assertEqual(store.batch_commit.call_count, int(failure == "commit"))
+                self.assertIsNone(thread._active_put_keys)
 
 
 class TestGVALayerReceivingTaskOwnership(unittest.TestCase):
@@ -633,6 +659,12 @@ class TestGVALayerReceivingTaskOwnership(unittest.TestCase):
         )
         self.assertEqual(thread._invalid_block_ids, {2})
         self.assertEqual(thread._active_load_indices, {0})
+        self.assertTrue(thread.save_disabled.is_set())
+
+        thread.m_store.batch_copy_get.side_effect = RuntimeError("copy failed")
+        thread._handle_range_request(meta, shared)
+        self.assertEqual(thread._invalid_block_ids, {1, 2})
+        self.assertEqual(thread._active_load_indices, set())
 
     def test_handle_request_does_not_clear_worker_owned_tasks(self):
         thread, _, _, _ = self._make_thread()
@@ -1820,7 +1852,7 @@ def test_receiver_rotation_for_tp_rank(rank):
         assert thread.request_queue.unfinished_tasks == 0
 
 
-# Execute both normal sentinel shutdown and backend-exception termination through run().
+# A failed backend read must not strand the next item or stop the receiver.
 @pytest.mark.parametrize("fail", [False, True], ids=["none-sentinel", "backend-error"])
 def test_receiving_thread_run_termination(fail):
     store = FakeStore()
@@ -1837,19 +1869,19 @@ def test_receiving_thread_run_termination(fail):
                 load_spec=LoadSpec(0, 16, True, token_len=16),
             )
         )
-    else:
-        thread.request_queue.put(None)
-    with patch.object(store, "get", side_effect=RuntimeError("backend get failed")):
+        thread.request_queue.put(
+            ReqMeta("next", block_ids=[6], block_hashes=[b"b"], load_spec=LoadSpec(0, 16, True, token_len=16))
+        )
+    thread.request_queue.put(None)
+    with patch.object(store, "get", side_effect=[RuntimeError("backend get failed"), [0]]):
         thread.start()
         thread.join(timeout=5)
     assert not thread.is_alive()
     assert thread.ready_event.is_set()
     assert thread.request_queue.unfinished_tasks == 0
-    if fail:
-        with pytest.raises(RuntimeError, match="asynchronous transfer"):
-            thread.raise_if_failed()
-    else:
-        thread.raise_if_failed()
+    thread.raise_if_failed()
+    assert thread._invalid_block_ids == ({5} if fail else set())
+    assert thread.get_and_clear_finished_requests() == ({"failure", "next"} if fail else set())
 
 
 # Verify absent and per-block error results mark the correct buffers without losing queue completion.
@@ -1968,12 +2000,15 @@ def test_layer_receiving_thread_run_terminates_and_drains_current_task(rank, fai
     )
     request = ReqMeta(
         "layer-failure",
+        block_ids=[7],
         block_ids_by_group_np=[np.asarray([7])],
         load_block_gvas_by_group_np=[np.asarray([100])],
         is_last_chunk=True,
     )
     task = LayerTransferTask(layer_id=0, block_ranges=[LayerBlockRange(request, 0, 1)])
-    receiver.add_request(LayerLoadTask(wait_for_save_layers=(), transfer_tasks=[task], layer_id=0) if fail else None)
+    if fail:
+        receiver.add_request(LayerLoadTask(wait_for_save_layers=(), transfer_tasks=[task], layer_id=0))
+    receiver.add_request(None)
     receiver.start()
     try:
         receiver.join(timeout=5)
@@ -1982,12 +2017,10 @@ def test_layer_receiving_thread_run_terminates_and_drains_current_task(rank, fai
         assert receiver.request_queue.unfinished_tasks == 0
         assert receiver.get_and_clear_finished_requests() == set()
         assert receiver.layer_load_finished_events[0].is_set() is fail
-        if fail:
-            with pytest.raises(RuntimeError, match="asynchronous transfer") as error:
-                receiver.raise_if_failed()
-            assert str(error.value.__cause__) == "layer copy failed"
-        else:
-            receiver.raise_if_failed()
+        receiver.raise_if_failed()
+        assert receiver._invalid_block_ids == ({7} if fail else set())
+        assert receiver.load_disabled.is_set() is fail
+        assert receiver.save_disabled.is_set() is fail
     finally:
         receiver.stop()
         receiver.join(timeout=5)

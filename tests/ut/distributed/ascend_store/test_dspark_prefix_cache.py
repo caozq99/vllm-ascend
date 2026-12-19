@@ -208,12 +208,10 @@ def test_allocation_failure_and_ssd_hit_never_copy_or_publish(gva):
     backend.exists = Mock(return_value=[0])
     cache.copy_fn = Mock(return_value=0)
 
+    cache.save(request, 4, {0: (0,), 1: (0,)})
     if gva == 0:
-        with pytest.raises(RuntimeError, match="allocation failed"):
-            cache.save(request, 4, {0: (0,), 1: (0,)})
         backend.exists.assert_called_once()
     else:
-        assert cache.save(request, 4, {0: (0,), 1: (0,)}) is None
         backend.exists.assert_not_called()
 
     cache.copy_fn.assert_not_called()
@@ -251,12 +249,37 @@ def test_mixed_ssd_hit_only_copies_and_publishes_owned_memory(ssd_index):
 def test_failed_draft_copy_is_not_published_and_releases_only_owned_write_lease():
     cache, backend, _, request = _cache_case()
     cache.copy_fn = Mock(return_value=-1)
-    with pytest.raises(RuntimeError, match="copy failed"):
-        cache.save(request, 4, {0: (0,), 1: (0,)})
+    cache.save(request, 4, {0: (0,), 1: (0,)})
     assert not backend.readable
     assert not backend.leases
     assert ("finish", (-1,)) in backend.calls
     assert ("finish", (0,)) not in backend.calls
+
+
+def test_lost_publication_reply_preserves_committed_draft_and_releases_lease():
+    cache, backend, _, request = _cache_case()
+    finish = backend.batch_write_finish
+
+    def publish_then_disconnect(keys, statuses):
+        finish(keys, statuses)
+        raise RuntimeError("lost reply")
+
+    backend.batch_write_finish = publish_then_disconnect
+    cache.save(request, 4, {0: (0,), 1: (0,)})
+    assert backend.readable == {cache.keys.make_key("h0", 2)}
+    assert not backend.leases
+    assert ("finish", (-1,)) not in backend.calls
+
+
+def test_lease_cleanup_does_not_mask_required_draft_restore_failure():
+    cache, backend, _, request = _cache_case()
+    blocks = {0: (0,), 1: (0,)}
+    cache.save(request, 4, blocks)
+    backend.batch_remove_lease = Mock(side_effect=RuntimeError("lease cleanup failed"))
+    cache.copy_fn = Mock(return_value=-1)
+    with pytest.raises(RuntimeError, match="copy failed"):
+        cache.restore(request, 4, blocks)
+    backend.batch_remove_lease.assert_called_once()
 
 
 def test_incomplete_other_writer_object_is_not_overwritten_or_published():
