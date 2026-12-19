@@ -42,7 +42,11 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_io import (
     MemCacheAllocationError,
     MemcacheStoreLayoutIO,
 )
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_layout import RequestStateLayout, SharedPoolLayout
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_layout import (
+    PoolObject,
+    RequestStateLayout,
+    SharedPoolLayout,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_mtp import draft_block_digest, transfers_mtp_cache
 from vllm_ascend.utils import speculator_uses_target_hidden_states
 
@@ -657,7 +661,7 @@ class SharedPoolTransfer:
         try:
             for request in metadata.requests:
                 if request.can_save and self.worker.can_put:
-                    plans = ()
+                    plans: tuple[PoolObject, ...] = ()
                     try:
                         plans = self._write_plans(request, seen)
                         if request.published_prompt_end and not plans:
