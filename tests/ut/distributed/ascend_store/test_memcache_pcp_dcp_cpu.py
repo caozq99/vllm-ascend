@@ -384,6 +384,7 @@ class TestMemcachePCPDCP(unittest.TestCase):
 
     def test_masks_fail_before_invalid_state_can_be_transferred(self):
         worker = SimpleNamespace(
+            layerwise_offload=True,
             block_key_hybrid=False,
             cache_coordinator=object(),
             cache_transfer_granularity=12288,
@@ -399,6 +400,9 @@ class TestMemcachePCPDCP(unittest.TestCase):
             self.production["_compute_reachable_store_masks"](worker, request)
         with self.assertRaisesRegex(RuntimeError, "load mask.*request.*12288"):
             self.production["_compute_reachable_load_masks"](worker, request, 12288)
+        worker.layerwise_offload = False
+        self.assertIsNone(self.production["_compute_reachable_store_masks"](worker, request))
+        self.assertFalse(request.can_save)
 
     def test_pcp_only_attention_replicas_still_share_objects(self):
         builder = self.bind(dcp=1)

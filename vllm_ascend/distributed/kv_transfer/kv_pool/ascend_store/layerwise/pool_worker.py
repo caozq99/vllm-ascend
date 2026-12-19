@@ -511,14 +511,22 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             if thread.is_alive():
                 thread.join()
         try:
-            if self._step_load_keys:
-                result = self.m_store.batch_remove_lease(list(self._step_load_keys))
-                if result != 0:
-                    logger.error("AscendStore shutdown lease cleanup returned %s", result)
-                self._step_load_keys.clear()
+            self._release_step_leases()
         finally:
             self.m_store.close()
         self._closed = True
+
+    def _release_step_leases(self) -> None:
+        if not self._step_load_keys:
+            return
+        keys, self._step_load_keys = list(self._step_load_keys), set()
+        try:
+            result = self.m_store.batch_remove_lease(keys)
+        except RuntimeError:
+            logger.exception("AscendStore lease cleanup failed for %d keys, relying on TTL", len(keys))
+            return
+        if result != 0:
+            logger.error("AscendStore lease cleanup returned %s, relying on TTL", result)
 
     def set_external_slot_release_waiter(self, waiter: Callable[[int], None]) -> bool:
         """Accept the MultiConnector composite slot-release waiter.
@@ -650,11 +658,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                 self._block_key_snapshots.pop(req_id, None)
         if (self._step_load_keys or self._uses_scheduler_lease) and self.kv_recv_thread is not None:
             self._drain_attention_transfers(full=True)
-        if self._step_load_keys:
-            keys, self._step_load_keys = list(self._step_load_keys), set()
-            result = self.m_store.batch_remove_lease(keys)
-            if result != 0:
-                logger.error("AscendStore lease cleanup returned %s; backend TTL will reclaim leases", result)
+        self._release_step_leases()
         if self.use_block_key_layerwise:
             self._release_layerwise_requests_terminal(finished_req_ids)
         scheduler_lease = meta.scheduler_gva_read_lease
@@ -956,11 +960,14 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             return []
         try:
             states = exists(keys)
-            if len(states) != len(keys):
-                raise RuntimeError(
-                    f"{error_context} existence check returned unexpected number of states: "
-                    f"expected={len(keys)}, actual={len(states)}"
+            if states is None or len(states) != len(keys):
+                logger.error(
+                    "%s existence check returned %s states for %d keys, treating all as missing",
+                    error_context,
+                    len(states) if states is not None else None,
+                    len(keys),
                 )
+                return keys
             return [key for key, state in zip(keys, states, strict=True) if int(state) != 1]
         except Exception as exc:
             logger.error(
@@ -998,6 +1005,9 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
     def _start_layerwise_put_keys(self, keys: list[str], object_size: int) -> list[int]:
         if not keys:
             return []
+        if object_size <= 0:
+            logger.error("Invalid layerwise object size %d, skipping %d PUTs", object_size, len(keys))
+            return [-1] * len(keys)
         return require_aligned_batch_results(
             "batch_put_start", keys, self.m_store.batch_put_start(keys, [object_size] * len(keys))
         )
@@ -1009,10 +1019,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
 
     def _layerwise_object_size_bytes(self) -> int:
         group_block_len = getattr(self, "group_block_len", {}).get(0, [])
-        object_size = sum(group_block_len) if group_block_len else self.page_size_bytes
-        if object_size <= 0:
-            raise RuntimeError(f"Layerwise object size must be positive, got {object_size}")
-        return object_size
+        return sum(group_block_len) if group_block_len else self.page_size_bytes
 
     def _queue_layerwise_revoke_keys(self, keys: list[str]) -> None:
         if not keys:
@@ -1059,10 +1066,11 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         try:
             results = self._start_layerwise_get_keys(keys)
         except Exception as exc:
-            logger.error("Layerwise batch_get_start failed keys=%s error=%s", keys, exc)
+            logger.error("Layerwise batch_get_start failed for %d keys, error=%s", len(keys), exc)
             self._release_failed_layerwise_get_attempts(request_ids_by_key)
             self._record_invalid_blocks_ids([block_id for _, _, block_id, _ in request_key_slots])
             for request, _, _, slot in request_key_slots:
+                request.can_save = False
                 if slot is None:
                     request.load_last_block_key = None
                 else:
@@ -1070,6 +1078,10 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             return
 
         results_by_key = dict(zip(keys, results, strict=True))
+        if any(results):
+            logger.error(
+                "Layerwise GET session failed for %d of %d keys", sum(code != 0 for code in results), len(keys)
+            )
         for key, result in results_by_key.items():
             self._layerwise_session_tracker.record_get_result(key, request_ids_by_key[key], succeeded=result == 0)
         request_load_keys: dict[int, list[str]] = {}
@@ -1085,6 +1097,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                     request_load_keys[request_identity].append(key)
                     request_seen_keys[request_identity].add(key)
                 continue
+            request.can_save = False
             self._record_invalid_blocks_ids([block_id])
             if slot is None:
                 request.load_last_block_key = None
@@ -1334,6 +1347,10 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             try:
                 masks = self.token_database.store_mask(request.save_end_token, request.num_prompt_tokens)
             except AssertionError as exc:
+                if not self.layerwise_offload:
+                    logger.exception("Invalid pool store mask for request %s, skipping save", request.req_id)
+                    request.can_save = False
+                    return None
                 raise RuntimeError(
                     f"Invalid pool store mask for request {request.req_id} at {request.save_end_token} tokens"
                 ) from exc

@@ -188,9 +188,11 @@ class LookupKeyServer:
                             )
                             response = self.encoder.encode((result.hit_length, result.tail_key_boundaries))
                         elif msg_type == RESET_MSG:
-                            self.pool_worker.reset_store()
-                            logger.info("AscendStore reset via remove_all succeeded.")
-                            response = [RESP_OK]
+                            if self.pool_worker.reset_store():
+                                logger.info("AscendStore reset via remove_all succeeded.")
+                                response = [RESP_OK]
+                            else:
+                                response = [RESP_ERR]
                         else:
                             logger.warning("LookupKeyServer received unknown msg_type: %r", msg_type)
                             response = [RESP_ERR]

@@ -112,7 +112,13 @@ class GvaDataPlane(LayerwiseDataPlane):
                 request.load_spec is None or not request.load_spec.layerwise_previous_step
             ):
                 worker._snapshot_keys.pop(request.req_id, None)
-            if self._alloc_gvas_for_save_for_request([request], hash_strings, public_allocated) is False:
+            try:
+                prepared = self._alloc_gvas_for_save_for_request([request], hash_strings, public_allocated)
+            except RuntimeError:
+                logger.exception("MemCache allocation failed for request %s", request.req_id)
+                worker._save_disabled.set()
+                break
+            if prepared is False:
                 logger.error("Memcache save preparation failed for %s", request.req_id)
                 worker._save_disabled.set()
         if worker._save_disabled.is_set():
@@ -160,7 +166,8 @@ class GvaDataPlane(LayerwiseDataPlane):
                     else request.block_ids_np
                 )
                 if block_ids_by_group is None:
-                    raise RuntimeError(f"Block IDs are not initialized for request {request.req_id}")
+                    logger.error("Missing block IDs for request %s group %d, skipping save", request.req_id, group_id)
+                    return False
                 save_owner = worker._is_layerwise_save_owner(group_id)
                 if group_id not in worker.cacheable_group_ids or (not save_owner and not worker.layerwise_offload):
                     all_group_gvas.append(np.zeros(len(block_ids_by_group), dtype=np.int64))
@@ -352,7 +359,14 @@ class GvaDataPlane(LayerwiseDataPlane):
         for request in requests:
             if request.load_spec is None or not request.load_spec.can_load:
                 continue
-            plan = self._plan_load_gvas_for_request(request)
+            try:
+                plan = self._plan_load_gvas_for_request(request)
+            except RuntimeError:
+                if self._worker.layerwise_offload:
+                    raise
+                logger.exception("Cannot plan MemCache read for request %s", request.req_id)
+                self._fail_load_preparation(request)
+                continue
             if plan is None:
                 self._fail_load_preparation(request)
                 continue
@@ -451,6 +465,14 @@ class GvaDataPlane(LayerwiseDataPlane):
     def _lease_load_gvas(self, keys: list[str], *, missing_keys: set[str] | None = None) -> list[int] | None:
         if not keys:
             return []
+        try:
+            return self._acquire_load_gvas(keys, missing_keys)
+        except RuntimeError:
+            # Confirmed leases remain in _step_load_keys until the step drains.
+            logger.exception("Failed to lease MemCache addresses for %d keys", len(keys))
+            return None
+
+    def _acquire_load_gvas(self, keys: list[str], missing_keys: set[str] | None) -> list[int] | None:
         worker = self._worker
         store = worker.m_store
         step_load_keys = worker._step_load_keys

@@ -206,10 +206,14 @@ class KVTransferThread(threading.Thread):
 
         assert self.m_store.store is not None
         batch_copy = self.m_store.store.batch_copy
-        if uses_scheduler_lease and direction == 1:
-            res = batch_copy(gvas, addrs, sizes, direction, _MEMCACHE_GET_DATA_FOR_LAYER_WISE)
-        else:
-            res = batch_copy(gvas, addrs, sizes, direction)
+        try:
+            if uses_scheduler_lease and direction == 1:
+                res = batch_copy(gvas, addrs, sizes, direction, _MEMCACHE_GET_DATA_FOR_LAYER_WISE)
+            else:
+                res = batch_copy(gvas, addrs, sizes, direction)
+        except RuntimeError:
+            logger.exception("MemCache batch_copy failed for direction=%d segments=%d", direction, len(gvas))
+            return -1
         if res != 0:
             dir_name = "save(L2G)" if direction == 0 else "load(G2L)" if direction == 1 else f"dir{direction}"
             logger.error("[KVPOOL] batch_copy %s FAILED res=%d", dir_name, res)
@@ -1248,34 +1252,42 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
                 key_list[:3],
             )
             load_get_start = time.perf_counter() if self._record_operation_cb is not None else 0.0
-            if memory_locations is None:
-                ret = self.m_store.get(key_list, addr_list, size_list)
-            else:
-                ret = get_bulk_by_memory_location(
-                    self.m_store,
-                    key_list,
-                    addr_list,
-                    size_list,
-                    tp_rank=self.tp_rank,
-                    memory_locations=memory_locations,
-                )
+            try:
+                if memory_locations is None:
+                    ret = self.m_store.get(key_list, addr_list, size_list)
+                else:
+                    ret = get_bulk_by_memory_location(
+                        self.m_store,
+                        key_list,
+                        addr_list,
+                        size_list,
+                        tp_rank=self.tp_rank,
+                        memory_locations=memory_locations,
+                    )
+            except RuntimeError:
+                logger.exception("Async KV pool GET failed for request %s", req_id)
+                self._finish_failed_receives([req_meta])
+                return
             if self._record_operation_cb is not None:
                 self._record_operation_cb(
                     "load_get",
                     time.perf_counter() - load_get_start,
                     len(key_list),
                 )
-            # A hybrid request must acknowledge a failed import as a unit.
-            if (
-                memory_locations is not None
-                or len(req_meta.block_ids_by_group) > 1
-                or getattr(self.m_store, "strict_get_results", False) is True
-            ):
-                if ret is None or len(ret) != len(key_list) or any(r != 0 for r in ret):
+            if ret is None or len(ret) != len(key_list):
+                self._finish_failed_receives([req_meta])
+                return
+            if any(r != 0 for r in ret):
+                # A hybrid request must acknowledge a failed import as a unit.
+                if (
+                    memory_locations is not None
+                    or len(req_meta.block_ids_by_group) > 1
+                    or getattr(self.m_store, "strict_get_results", False) is True
+                ):
                     self._finish_failed_receives([req_meta])
                     return
-            elif ret is None or any(r != 0 for r in ret):
-                missing_block_ids = record_failed_blocks(block_id_list, ret if ret is not None else [1] * len(key_list))
+                req_meta.can_save = False
+                missing_block_ids = record_failed_blocks(block_id_list, ret)
                 with self._invalid_block_ids_lock:
                     self._invalid_block_ids.update(missing_block_ids)
             logger.debug(

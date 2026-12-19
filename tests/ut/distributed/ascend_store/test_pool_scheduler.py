@@ -155,6 +155,16 @@ def test_layerwise_readability_probes_all_keys_once_and_folds_variable_width_blo
     probe.assert_called_once_with(["a", "b", "c"])
 
 
+@pytest.mark.parametrize("bad_result", [[True], [True, 1, False], None, RuntimeError("lookup unavailable")])
+def test_unreliable_readability_is_a_miss_and_next_probe_can_hit(bad_result):
+    scheduler = LayerwiseKVPoolScheduler.__new__(LayerwiseKVPoolScheduler)
+    scheduler.store_scheduler = MagicMock()
+    scheduler.store_scheduler.batch_is_readable.side_effect = [bad_result, [True, True, True]]
+    keys = [["a", "b"], ["c"]]
+    assert scheduler._query_layerwise_block_hits(keys) == [False, False]
+    assert scheduler._query_layerwise_block_hits(keys) == [True, True]
+
+
 @pytest.mark.parametrize("dspark", [False, True])
 def test_joint_prefix_keys_keep_target_keys_and_require_every_final_pp_draft_replica(dspark):
     scheduler = LayerwiseKVPoolScheduler.__new__(LayerwiseKVPoolScheduler)
@@ -2702,6 +2712,8 @@ class TestKVPoolSchedulerLayerwiseReachableLookup(unittest.TestCase):
             with self.subTest(statuses=statuses):
                 store.exists.return_value = statuses
                 self.assertEqual(scheduler._query_layerwise_block_hits([["block0"], ["block1"]]), expected)
+        store.exists.side_effect = RuntimeError("lookup unavailable")
+        self.assertEqual(scheduler._query_layerwise_block_hits([["block0"], ["block1"]]), [False, False])
         store.batch_is_readable.assert_not_called()
         store.batch_get_key_info.assert_not_called()
 

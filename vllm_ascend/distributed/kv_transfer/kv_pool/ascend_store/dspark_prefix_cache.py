@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
+from vllm.logger import logger
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     ReqMeta,
@@ -202,6 +203,17 @@ class DSparkPrefixCache:
             result.append(addresses[0])
         return result
 
+    def _release_leases(self, keys: list[str]) -> None:
+        if not keys:
+            return
+        try:
+            status = self.backend.batch_remove_lease(keys)
+        except RuntimeError:
+            logger.exception("DSpark prefix lease cleanup failed for %d keys, relying on TTL", len(keys))
+            return
+        if status != 0:
+            logger.error("DSpark prefix lease cleanup returned %s for %d keys, relying on TTL", status, len(keys))
+
     def restore(self, request: ReqMeta, offset: int, blocks_by_group: Mapping[int, Sequence[int]]) -> int:
         keys = self._block_keys(request, offset, exact=True)
         if not keys:
@@ -223,17 +235,25 @@ class DSparkPrefixCache:
                 gvas = self._gvas(chunk)
                 self._copy(range(start, start + len(chunk)), gvas, blocks_by_group, 1)
             finally:
-                if leased and self.backend.batch_remove_lease(leased) != 0:
-                    raise RuntimeError("DSpark prefix read lease release failed")
+                self._release_leases(leased)
         return offset
 
     def save(self, request: ReqMeta, through_tokens: int, blocks_by_group: Mapping[int, Sequence[int]]) -> None:
+        # The producer still owns the local draft KV. A failed optional save
+        # only costs a subsequent prefix hit. Restore has no such fallback.
+        try:
+            self._save_prefix(request, through_tokens, blocks_by_group)
+        except RuntimeError:
+            logger.exception("Skipping DSpark prefix save for request %s", request.req_id)
+
+    def _save_prefix(self, request: ReqMeta, through_tokens: int, blocks_by_group: Mapping[int, Sequence[int]]) -> None:
         keys = self._block_keys(request, through_tokens, exact=False)
         for start in range(0, len(keys), _RPC_BLOCKS):
             chunk = keys[start : start + _RPC_BLOCKS]
             readable = self.backend.batch_is_readable(chunk)
-            if len(readable) != len(chunk) or any(type(result) is not bool for result in readable):
-                raise RuntimeError("DSpark prefix readability response is incomplete")
+            if readable is None or len(readable) != len(chunk) or any(type(result) is not bool for result in readable):
+                logger.error("Invalid DSpark readability response for request %s, skipping save", request.req_id)
+                return
             # Existing objects need no write. They may be evicted after this
             # probe; only restore needs to validate and lease their metadata.
             indices = [start + index for index, hit in enumerate(readable) if not hit]
@@ -241,6 +261,7 @@ class DSparkPrefixCache:
             if not missing:
                 continue
             allocated: list[str] = []
+            publishing = False
             try:
                 gvas = self.backend.batch_alloc(missing, [self.page_bytes] * len(missing), _LEASE_TTL_MS)
                 if gvas is not None:
@@ -255,12 +276,14 @@ class DSparkPrefixCache:
                     or len(gvas) != len(missing)
                     or any(type(address) is not int and not isinstance(address, np.integer) for address in gvas)
                 ):
-                    raise RuntimeError("DSpark prefix allocation response is incomplete")
+                    logger.error("Incomplete DSpark allocation response for request %s", request.req_id)
+                    return
                 collisions = [key for key, address in zip(missing, gvas, strict=True) if address <= 0]
                 if collisions:
                     exists = self.backend.exists(collisions)
                     if exists is None or len(exists) != len(collisions) or any(result != 1 for result in exists):
-                        raise RuntimeError("DSpark prefix allocation failed")
+                        logger.error("DSpark prefix allocation failed for request %s", request.req_id)
+                        return
                     # Another DP writer owns these objects, possibly still WRITING.
                     # Joint prefix lookup will remain a miss until they are readable.
                 owned_indices = [
@@ -271,14 +294,18 @@ class DSparkPrefixCache:
                     continue
                 # WRITING objects need not expose readable metadata until publication.
                 self._copy(owned_indices, owned_gvas, blocks_by_group, 0)
+                # After WRITE_OK is submitted an ambiguous reply can include
+                # committed objects. WRITE_FAIL would delete those objects.
+                publishing = True
                 statuses = self.backend.batch_write_finish(allocated, [0] * len(allocated))
                 if statuses is None or len(statuses) != len(allocated) or any(result != 0 for result in statuses):
-                    raise RuntimeError("DSpark prefix publication failed")
-            except Exception:
-                # Never invalidate a colliding object owned by another writer.
-                if allocated:
-                    self.backend.batch_write_finish(allocated, [-1] * len(allocated))
-                raise
+                    logger.error("DSpark prefix publication failed for request %s", request.req_id)
+                    return
             finally:
-                if allocated and self.backend.batch_remove_lease(allocated) != 0:
-                    raise RuntimeError("DSpark prefix write lease release failed")
+                try:
+                    if allocated and not publishing:
+                        self.backend.batch_write_finish(allocated, [-1] * len(allocated))
+                except RuntimeError:
+                    logger.exception("Failed to abort DSpark prefix save for request %s", request.req_id)
+                finally:
+                    self._release_leases(allocated)

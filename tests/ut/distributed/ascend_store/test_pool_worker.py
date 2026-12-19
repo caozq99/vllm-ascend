@@ -2311,10 +2311,10 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
         self.assertEqual((len(keys), addrs, sizes), (1, [[1000]], [[160]]))
 
     def test_sync_load_failure_is_reported_by_worker(self):
-        for ret in ([1], None):
+        for ret in ([1], [], None, RuntimeError("store offline")):
             with self.subTest(ret=ret):
                 worker = self._make_worker(extra_config={"backend": "mooncake", "load_async": False})
-                worker.m_store.get = MagicMock(return_value=ret)
+                worker.m_store.get = MagicMock(side_effect=[ret])
                 worker.token_database.set_group_buffers({0: [1000]}, {0: [160]})
                 req = ReqMeta(
                     req_id="r1",
@@ -2328,6 +2328,7 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
                 worker.start_load_kv(meta)
                 self.assertEqual(worker.get_block_ids_with_load_errors(), {7})
                 self.assertEqual(worker.get_block_ids_with_load_errors(), set())
+                self.assertFalse(req.can_save)
 
     @patch(
         "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.KVCacheStoreRecvingThread.start",
@@ -4258,6 +4259,23 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
         self.assertEqual(request.load_keys, [])
         self.assertEqual(worker.get_block_ids_with_load_errors(), {7})
 
+    def test_layerwise_lease_exceptions_disable_save_and_preserve_confirmed_lease_cleanup(self):
+        worker = self._make_gva_worker()
+        worker.layerwise_offload = False
+        request = self._make_gva_request(load_spec=LoadSpec(0, 16, True), can_save=True)
+        worker.m_store.batch_add_lease.return_value = [0]
+        worker.m_store.batch_get_key_info.side_effect = RuntimeError("metadata unavailable")
+        worker.m_store.batch_remove_lease.side_effect = RuntimeError("cleanup unavailable")
+        worker._data_plane.prepare_sessions([request])
+        self.assertFalse(request.load_spec.can_load)
+        self.assertFalse(request.can_save)
+        self.assertEqual(worker.get_block_ids_with_load_errors(), {7})
+        worker.m_store.batch_alloc.assert_not_called()
+        self.assertEqual(len(worker._step_load_keys), 1)
+        worker._release_step_leases()
+        self.assertFalse(worker._step_load_keys)
+        worker.m_store.batch_remove_lease.assert_called_once()
+
     def test_partial_lease_failure_reports_request_without_retry(self):
         worker = self._make_gva_worker()
         worker._reused_layers_by_group = {0: {0}}
@@ -4540,14 +4558,14 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
         self.assertEqual(requests[1].save_keys, ["llama-7b@7365636f6e64@0"])
 
     def test_save_hash_conversion_allocation_failure_stops_remaining_requests(self):
-        for allocation in (None, [], [0, 102]):
+        for allocation in (None, [], [0, 102], RuntimeError("allocation unavailable")):
             with self.subTest(allocation=allocation):
                 worker = self._make_gva_worker()
                 requests = [
                     self._make_hash_save_request([b"h0", b"h1"], req_id="first"),
                     self._make_hash_save_request([b"other"], req_id="second"),
                 ]
-                worker.m_store.batch_alloc.return_value = allocation
+                worker.m_store.batch_alloc.side_effect = [allocation]
                 with patch(
                     "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes.gva.block_hash_to_str",
                     wraps=block_hash_to_str,
@@ -5569,7 +5587,7 @@ class TestKVPoolWorkerResetStore(unittest.TestCase):
         worker.m_store = MagicMock()
         worker.m_store.remove_all.side_effect = lambda: order.append("remove_all")
 
-        worker.reset_store()
+        self.assertTrue(worker.reset_store())
 
         self.assertEqual(order, ["join", "remove_all"])
 
@@ -5580,8 +5598,8 @@ class TestKVPoolWorkerResetStore(unittest.TestCase):
         worker.kv_send_thread = None
         worker.m_store = MagicMock()
 
-        worker.reset_store()
-
+        worker.m_store.remove_all.return_value = False
+        self.assertFalse(worker.reset_store())
         worker.m_store.remove_all.assert_called_once_with()
 
 

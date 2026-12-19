@@ -16,7 +16,6 @@ from vllm_ascend.ascend_config import KVPPConfig
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
     resolve_backend,
 )
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import BatchResultShapeError
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.dspark_prefix_cache import DSparkPrefixKeys
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
     get_layerwise_reuse_backing_bytes,
@@ -334,7 +333,8 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         if self.use_layerwise_transfer:
             return StoreLookupResult(self._get_layerwise_hit_tokens(request, prompt_token_len, num_computed_tokens))
 
-        raise RuntimeError(f"Unsupported layerwise data plane: {self.layerwise_data_plane!r}")
+        logger.error("Unsupported layerwise data plane %r, skipping external lookup", self.layerwise_data_plane)
+        return None
 
     def _get_layerwise_hit_tokens(
         self,
@@ -559,17 +559,26 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
             # Probe committed keys here and resolve the leased addresses once when building the step.
             try:
                 existence_statuses = self.store_scheduler.exists(all_keys)
-            except BatchResultShapeError as exc:
-                logger.warning("%s; treating all %d keys as misses", exc, len(all_keys))
+            except RuntimeError:
+                logger.exception("MemCache existence probe failed for %d keys, treating them as misses", len(all_keys))
                 return [False] * len(keys_by_block)
             if existence_statuses is None or len(existence_statuses) != len(all_keys):
                 logger.warning("MemCache existence probe failed for %d keys; treating them as misses", len(all_keys))
                 return [False] * len(keys_by_block)
             readable = [status == 1 for status in existence_statuses]
         else:
-            readable = self.store_scheduler.batch_is_readable(all_keys)
-            if len(readable) != len(all_keys) or any(type(state) is not bool for state in readable):
-                raise RuntimeError("Layerwise readability probe returned invalid results")
+            try:
+                readable = self.store_scheduler.batch_is_readable(all_keys)
+            except RuntimeError:
+                logger.exception("KV pool readability probe failed for %d keys, treating them as misses", len(all_keys))
+                return [False] * len(keys_by_block)
+            if (
+                not isinstance(readable, (list, tuple))
+                or len(readable) != len(all_keys)
+                or any(type(state) is not bool for state in readable)
+            ):
+                logger.error("Invalid KV pool readability response for %d keys, treating them as misses", len(all_keys))
+                return [False] * len(keys_by_block)
 
         block_hits = []
         offset = 0
