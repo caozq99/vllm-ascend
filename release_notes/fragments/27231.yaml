@@ -1,0 +1,8 @@
+pr: 27231
+entries:
+  - category: bugfix
+    text: >-
+      With AscendStore KV pooling, a temporary backend failure during prefix
+      lookup or an optional cache write could interrupt inference. AscendStore
+      now logs the failure and treats the lookup as a cache miss or skips the
+      write. Required restores still stop if the KV cache is incomplete.
